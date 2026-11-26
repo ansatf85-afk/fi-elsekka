@@ -1,0 +1,18 @@
+رفع "في السكة" على استضافة (بيشتغل 24 ساعة حتى لو جهازك مقفول) - Railway
+=====================================================================
+تنبيه: المشروع فيه صور بطاقات ناس. لو هترفعه على GitHub لازم الريبو يكون Private.
+
+1) ادخل github.com واعمل ريبو جديد Private، وارفع كل ملفات الفولدر ده
+   (server.js, package.json, Dockerfile, public/). ولو عايز بياناتك القديمة
+   ارفع data.json كمان جنب server.js.
+2) ادخل railway.com، سجّل بحساب GitHub، واختار New Project > Deploy from GitHub repo
+   واختار الريبو.
+3) من تبويب Variables ضيف:
+      ADMIN_PASSWORD = كلمة سر قوية لصفحة الحسابات
+      DATA_DIR       = /data
+4) من تبويب Settings (أو Volumes) ضيف Volume واعمل Mount Path = /data
+   (ده اللي بيحفظ الأوردرات والصور، من غيره البيانات بتضيع مع كل تحديث).
+5) من Settings > Networking اضغط Generate Domain. هيدّيك رابط https ثابت.
+6) افتح الرابط. وصفحة الحسابات: الرابط + #admin
+
+التحديث بعد كده: عدّل الملف على GitHub وRailway بيحدّث لوحده (البيانات في الـVolume مش بتتمسح).

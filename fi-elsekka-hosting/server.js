@@ -1,0 +1,919 @@
+// سيرفر "في السكة" - من غير أي مكتبات. التشغيل: node server.js
+const http = require('http'), https = require('https'), fs = require('fs'), path = require('path'), crypto = require('crypto'), zlib = require('zlib');
+
+const PORT = process.env.PORT || 3000;
+const DATA_DIR = process.env.DATA_DIR || __dirname;           // مكان حفظ البيانات
+const ADMIN_PASSWORD = process.env.ADMIN_PASSWORD || '';      // اختياري: يقفل صفحة الحسابات
+const FILE = path.join(DATA_DIR, 'data.json');
+const PUBLIC = path.join(__dirname, 'public');
+const MAX_BODY = 12 * 1024 * 1024, MAX_IMG = 2 * 1024 * 1024;
+const HTTPS_PORT = process.env.HTTPS_PORT || 3443;
+const CERT_DIR = process.env.CERT_DIR || path.join(__dirname, 'certs');   // key.pem + cert.pem
+const BOUNDS = { south: 31.17, north: 31.34, west: 32.20, east: 32.40 };
+
+// أول تشغيل على استضافة: لو فيه data.json جنب السيرفر وما فيش واحد في مكان الحفظ، ننسخه
+try {
+  const seed = path.join(__dirname, 'data.json');
+  if (DATA_DIR !== __dirname && !fs.existsSync(FILE) && fs.existsSync(seed)) { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.copyFileSync(seed, FILE); }
+} catch (e) { console.error('نسخ البيانات فشل:', e.message); }
+let db = { v: 1, orders: [], drivers: [], feedback: [] };
+try { db = { ...db, ...JSON.parse(fs.readFileSync(FILE, 'utf8')) }; } catch (e) { /* أول تشغيل */ }
+db.feedback = db.feedback || [];
+const pos = {};
+const hits = {}, fails = {};                                               // مواقع المناديب اللحظية
+let timer;
+
+function flush() {
+  try {
+    fs.mkdirSync(DATA_DIR, { recursive: true });
+    fs.writeFileSync(FILE + '.tmp', JSON.stringify(db));
+    fs.renameSync(FILE + '.tmp', FILE);
+  } catch (e) { console.error('فشل الحفظ:', e.message); }
+}
+function touch() { db.v++; clearTimeout(timer); timer = setTimeout(flush, 400); }
+['SIGINT', 'SIGTERM'].forEach(s => process.on(s, () => { flush(); process.exit(0); }));
+
+const fail = (status, msg) => { const e = new Error(msg); e.status = status; throw e; };
+const str = (v, max) => String(v == null ? '' : v).trim().slice(0, max);
+const isPhone = p => /^01[0125]\d{8}$/.test(p);
+// تحقق حقيقي: لازم تكون صورة فعلًا (JPEG/PNG/WebP) مش مجرد نص بيبدأ بـ data:image
+const isImg = s => {
+  if (typeof s !== 'string' || s.length > MAX_IMG) return false;
+  const m = /^data:image\/(jpeg|jpg|png|webp);base64,([A-Za-z0-9+/=]+)$/.exec(s);
+  if (!m) return false;
+  const h = Buffer.from(m[2].slice(0, 24), 'base64');
+  return (h[0] === 0xFF && h[1] === 0xD8) ||                                   // JPEG
+         (h[0] === 0x89 && h[1] === 0x50 && h[2] === 0x4E && h[3] === 0x47) ||  // PNG
+         (h.toString('ascii', 0, 4) === 'RIFF' && h.toString('ascii', 8, 12) === 'WEBP'); // WebP
+};
+const isNum = n => typeof n === 'number' && Number.isFinite(n);
+const newId = p => p + Date.now().toString(36) + crypto.randomBytes(3).toString('hex');
+const pub = d => ({ id: d.id, name: d.name, phone: d.phone, verified: true });
+const findOrder = id => db.orders.find(o => o.id === id) || fail(404, 'الأوردر مش موجود');
+const findDriver = id => db.drivers.find(d => d.id === id) || fail(403, 'حساب المندوب مش موجود');
+function authDriver(b) {
+  const d = findDriver(b.driverId);
+  if (!b.token || !(d.tokens || []).includes(b.token)) fail(401, 'سجّل دخولك تاني');
+  return d;
+}
+const hashPin = (pin, salt) => crypto.scryptSync(pin, salt, 32).toString('hex');
+function newToken(d) { const t = crypto.randomBytes(16).toString('hex'); d.tokens = [...(d.tokens || []).slice(-4), t]; return t; }
+// حد أقصى للطلبات: مفتاح + عدد + مدة
+function limit(key, max, ms) {
+  const now = Date.now(), h = (hits[key] || []).filter(t => now - t < ms);
+  if (h.length >= max) fail(429, 'محاولات كتير، استنى شوية وجرّب تاني');
+  h.push(now); hits[key] = h;
+}
+// عميل موثوق: عدّى TRUST_AFTER أوردر اتأكدوا بإيدك واتسلّموا، ومترفضلوش تحويل قبل كده
+const TRUST_AFTER = Number(process.env.TRUST_AFTER) || 10;
+const isTrusted = phone => {
+  const mine = db.orders.filter(x => x.clientPhone === phone);
+  if (mine.some(x => x.wasRejected)) return false;
+  return mine.filter(x => x.status === 'delivered' && x.clientPaid && !x.autoApproved).length >= TRUST_AFTER;
+};
+const needAdmin = req => { if (ADMIN_PASSWORD && req.headers['x-admin'] !== ADMIN_PASSWORD) fail(401, 'كلمة السر غلط'); };
+
+// كل واحد بياخد اللي يخصه بس: العميل أوردراته + بيانات المندوب أثناء التوصيل فقط
+const online = {};   // مواقع المناديب الشغالين دلوقتي
+const watching = {}; // آخر مرة عميل كان فاتح تتبع أوردر (orderId -> وقت)
+const distKm = (a, b) => { const r = Math.PI / 180, dl = (b.lat - a.lat) * r, dg = (b.lng - a.lng) * r, x = Math.sin(dl / 2) ** 2 + Math.cos(a.lat * r) * Math.cos(b.lat * r) * Math.sin(dg / 2) ** 2; return 6371 * 2 * Math.asin(Math.sqrt(x)); };
+const isLive = p => p && Date.now() - p.t < 120000;
+const nearbyCount = o => Object.values(online).filter(p => isLive(p) && distKm(p, o) <= 5).length;
+// العميل بيشوف عروض المناديب بأسمائهم وأسعارهم وبعدهم
+const withOffers = o => ({ ...o, offers: (o.offers || []).map(x => { const d = db.drivers.find(y => y.id === x.driverId), p = online[x.driverId]; return { driverId: x.driverId, name: d ? d.name : '', price: x.price, km: isLive(p) ? distKm(p, o) : null }; }) });
+// المندوب مايشوفش العنوان بالظبط ولا عروض غيره غير بعد "تم استلام الأوردر"
+const forDriver = (o, did) => {
+  const base = { ...o, offers: (o.offers || []).filter(x => did && x.driverId === did) };
+  return o.picked ? base : { ...base, recipientName: '', recipientPhone: '', lat: Math.round(o.lat * 100) / 100, lng: Math.round(o.lng * 100) / 100, address: o.area + ' (العنوان بيظهر بعد ما تستلم الأوردر)' };
+};
+
+function state(q) {
+  const phone = q.get('phone') || '', since = Number(q.get('since'));
+  const dr = db.drivers.find(d => d.id === q.get('driver'));
+  const did = dr && (dr.tokens || []).includes(q.get('token')) ? dr.id : '';
+  // العميل فاتح تتبع أوردره دلوقتي: نسجّل ده عشان المندوب يبعت لوكشن أسرع وأدق
+  const watchOrder = q.get('watch');
+  if (phone && watchOrder) { const wo = db.orders.find(o => o.id === watchOrder && o.clientPhone === phone && o.status === 'accepted'); if (wo) watching[wo.id] = Date.now(); }
+  const list = [], need = new Set(), near = {};
+  for (const o of db.orders) {
+    if (phone && o.clientPhone === phone) {
+      list.push(withOffers(o));
+      if (o.status === 'accepted') need.add(o.driverId);
+      if (o.status === 'new') near[o.id] = nearbyCount(o);
+    }
+    else if (did && o.driverId === did) list.push(forDriver(o, did));
+    else if (o.status === 'new') { const { clientPhone, ...rest } = forDriver(o, did); list.push(rest); }
+  }
+  const p = {};
+  for (const o of list) if (o.status === 'accepted' && pos[o.id]) p[o.id] = pos[o.id];
+  const hot = !!did && db.orders.some(o => o.driverId === did && o.status === 'accepted' && Date.now() - (watching[o.id] || 0) < 15000);
+  if (since === db.v) return { v: db.v, same: true, pos: p, nearby: near, watch: hot };
+  const drivers = db.drivers.filter(d => need.has(d.id) || d.id === did)
+    .map(d => need.has(d.id) ? { ...pub(d), selfie: d.selfie, idFront: d.idFront, idBack: d.idBack } : pub(d));
+  const auth = (phone ? '&phone=' + encodeURIComponent(phone) : '') + (did ? '&driver=' + did + '&token=' + encodeURIComponent(q.get('token') || '') : '');
+  const lite = o => {
+    const r = { ...o };
+    if (o.proofPhoto) r.proofPhoto = '/api/img/proof/' + o.id + '?v=' + (o.proofAt || 1) + auth;
+    if (o.payProof) r.payProof = '/api/img/pay/' + o.id + '?v=' + (o.payProofAt || 1) + auth;
+    return r;
+  };
+  const dl = d => { const r = { ...d }; for (const k of ['selfie', 'idFront', 'idBack']) if (d[k]) r[k] = '/api/img/' + k + '/' + d.id + '?v=1' + auth; return r; };
+  return { v: db.v, orders: list.map(lite), drivers: drivers.map(dl), pos: p, nearby: near, watch: hot };
+}
+
+
+
+// ===== تأكيد تلقائي لصورة التحويل (للعملاء الموثوقين فقط) =====
+const INSTAPAY_NUMBER = process.env.INSTAPAY_NUMBER || '01021008698';
+const INSTAPAY_NAME = process.env.INSTAPAY_NAME || 'محمد مندور';
+const VERIFY_MODEL = process.env.VERIFY_MODEL || 'claude-sonnet-4-6';
+const autoToday = phone => db.orders.filter(x => x.clientPhone === phone && x.autoApproved && Date.now() - (x.acceptedAt || 0) < 86400000).length;
+const notifyAdminPending = (o, why) => pushTo('admin', 'admin', { title: '💳 تحويل جديد مستني تأكيدك', body: o.clientName + ' — ' + o.title + ' — ' + o.deliveryFee + ' ج.م' + (why ? ' (مراجعة يدوية: ' + why + ')' : ''), url: '/#admin', tag: 'pay-' + o.id });
+const digits = v => String(v || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/\D/g, '');
+
+// فحص نتيجة قراءة الصورة: بيرجّع null لو كله تمام، أو سبب الرفض
+function checkProof(o, r) {
+  if (!r || typeof r !== 'object') return 'مقدرناش نقرا الصورة';
+  if (!r.is_transfer_screenshot || !r.success) return 'مش واضح إنها تحويل ناجح';
+  if (r.looks_edited) return 'الصورة شكلها متعدّلة';
+  if (!(Math.abs(Number(r.amount) - o.deliveryFee) < 0.01)) return 'المبلغ مش مطابق';
+  const ph = digits(r.recipient_phone), nm = String(r.recipient_name || '');
+  const nameOk = INSTAPAY_NAME.split(/\s+/).filter(t => t.length > 2).filter(t => nm.includes(t)).length >= 2;
+  const phoneOk = ph.length >= 6 && digits(INSTAPAY_NUMBER).endsWith(ph.slice(-6));
+  if (!phoneOk && !nameOk) return 'المستلم مش حسابنا';
+  const t = Date.parse(r.datetime_iso);
+  if (!t || t < (o.chosenAt || 0) - 300000 || t > Date.now() + 300000 || Date.now() - t > 2700000) return 'وقت التحويل مش مناسب';
+  const ref = String(r.reference || '').trim();
+  if (ref.length < 6) return 'مفيش رقم عملية واضح';
+  if (db.orders.some(x => x.id !== o.id && x.payRef === ref)) return 'رقم العملية اتستخدم قبل كده';
+  return null;
+}
+function readProof(photo) {
+  return new Promise(resolve => {
+    const m = /^data:(image\/[a-z]+);base64,(.+)$/.exec(photo);
+    if (!m) return resolve(null);
+    const now = new Date(Date.now() + 2 * 3600000).toISOString().replace('Z', '+02:00');
+    const prompt = 'دي لقطة شاشة من المفروض إنها تحويل إنستا باي أو محفظة في مصر. الوقت الحالي في مصر: ' + now + '. رجّع JSON فقط من غير أي كلام تاني بالشكل: {"is_transfer_screenshot":bool,"success":bool,"amount":number|null,"recipient_phone":string|null,"recipient_name":string|null,"datetime_iso":"ISO 8601 بتوقيت مصر +02:00"|null,"reference":"رقم العملية/المرجع"|null,"note":string|null,"looks_edited":bool}. looks_edited=true لو فيه علامات تعديل (خطوط مش متناسقة، أرقام مختلفة الحجم، قص غريب). متخمّنش حاجة مش ظاهرة، حط null.';
+    const body = JSON.stringify({ model: VERIFY_MODEL, max_tokens: 500, messages: [{ role: 'user', content: [{ type: 'image', source: { type: 'base64', media_type: m[1], data: m[2] } }, { type: 'text', text: prompt }] }] });
+    const req = https.request({ method: 'POST', hostname: 'api.anthropic.com', path: '/v1/messages', headers: { 'content-type': 'application/json', 'x-api-key': process.env.ANTHROPIC_API_KEY, 'anthropic-version': '2023-06-01', 'content-length': Buffer.byteLength(body) } }, res => {
+      const ch = []; res.on('data', c => ch.push(c));
+      res.on('end', () => { try { const t = JSON.parse(Buffer.concat(ch).toString()).content.map(c => c.text || '').join(''); resolve(JSON.parse(t.replace(/```json|```/g, '').trim())); } catch (e) { resolve(null); } });
+    });
+    req.on('error', () => resolve(null)); req.setTimeout(30000, () => { req.destroy(); resolve(null); }); req.end(body);
+  });
+}
+
+// ===== قراءة الصورة مجانًا بـ Tesseract (OCR) من غير مفتاح =====
+const { execFile } = require('child_process'), os = require('os');
+const MONTHS = { jan: 1, feb: 2, mar: 3, apr: 4, may: 5, jun: 6, jul: 7, aug: 8, sep: 9, oct: 10, nov: 11, dec: 12, 'يناير': 1, 'فبراير': 2, 'مارس': 3, 'أبريل': 4, 'ابريل': 4, 'مايو': 5, 'يونيو': 6, 'يوليو': 7, 'أغسطس': 8, 'اغسطس': 8, 'سبتمبر': 9, 'أكتوبر': 10, 'اكتوبر': 10, 'نوفمبر': 11, 'ديسمبر': 12 };
+const latin = v => String(v || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+// بيحوّل نص الصورة لنفس شكل نتيجة القراءة، وأي حاجة مش واضحة بتبقى null (فيروح للمراجعة اليدوية)
+function parseProofText(raw, fee) {
+  const t = latin(raw), low = t.toLowerCase();
+  const out = { is_transfer_screenshot: /instapay|انستا|إنستا|تحويل|transfer|تم الارسال|sent/i.test(t), success: false, amount: null, recipient_phone: null, recipient_name: t, datetime_iso: null, reference: null, looks_edited: false };
+  out.success = /نجح|ناجح|تمت|successful|success|completed|تم التحويل|تم الارسال|تم الإرسال/i.test(t) && !/فشل|failed|rejected|مرفوض|declined/i.test(t);
+  // المبلغ: أرقام جنب ج.م / EGP أو أي رقم، ولو فيه رقم بيساوي سعر التوصيل نعتمده
+  const nums = [...t.matchAll(/(\d{1,6}(?:[.,]\d{1,2})?)/g)].map(m => Number(m[1].replace(',', '.'))).filter(n => n > 0);
+  const near = [...t.matchAll(/(?<!\d)(\d{1,6}(?:[.,]\d{1,2})?)(?!\d)\s*(?:ج\.?\s?م|جنيه|egp|le(?![a-z]))|(?:egp|le(?![a-z])|ج\.?\s?م|جنيه)\s*(\d{1,6}(?:[.,]\d{1,2})?)(?!\d)/gi)].map(m => Number((m[1] || m[2]).replace(',', '.')));
+  out.amount = near.includes(fee) ? fee : (near[0] != null ? near[0] : (nums.includes(fee) ? fee : null));
+  // المستلم: رقمنا أو آخر 6 أرقام منه (حتى لو متخبّي بنجوم)
+  const myTail = digitsOnly(INSTAPAY_NUMBER).slice(-6), compact = t.replace(/[\s\-*•x]/gi, '');
+  if (compact.includes(myTail) || new RegExp('[*•x]{2,}\\s?' + myTail.slice(-4)).test(t)) out.recipient_phone = INSTAPAY_NUMBER;
+  // رقم العملية: أطول رقم 9-20 خانة مش رقم موبايل
+  const longs = [...t.matchAll(/\d{9,20}/g)].map(m => m[0]).filter(x => !(x.length === 11 && x.startsWith('01')) && !(x.length === 12 && x.startsWith('201')));
+  if (longs.length) out.reference = longs.sort((a, b) => b.length - a.length)[0];
+  // التاريخ والوقت
+  let y, mo, d;
+  let m = /(\d{4})[\/\-.](\d{1,2})[\/\-.](\d{1,2})/.exec(t);
+  if (m) { y = +m[1]; mo = +m[2]; d = +m[3]; }
+  else if ((m = /(\d{1,2})[\/\-.](\d{1,2})[\/\-.](\d{4})/.exec(t))) { d = +m[1]; mo = +m[2]; y = +m[3]; }
+  else if ((m = /(\d{1,2})\s+([A-Za-z\u0600-\u06FF]{3,9})\.?,?\s+(\d{4})/.exec(t)) && MONTHS[m[2].toLowerCase().slice(0, m[2].match(/^[A-Za-z]/) ? 3 : 20)]) { d = +m[1]; mo = MONTHS[m[2].toLowerCase().slice(0, m[2].match(/^[A-Za-z]/) ? 3 : 20)]; y = +m[3]; }
+  const tm = /(\d{1,2}):(\d{2})(?::\d{2})?\s*([APap]\.?[Mm]\.?|ص|م)?/.exec(t);
+  if (y && tm && mo >= 1 && mo <= 12 && d >= 1 && d <= 31) {
+    let h = +tm[1]; const ap = (tm[3] || '').toLowerCase();
+    if ((ap.startsWith('p') || ap === 'م') && h < 12) h += 12; if ((ap.startsWith('a') || ap === 'ص') && h === 12) h = 0;
+    if (h < 24 && +tm[2] < 60) out.datetime_iso = `${y}-${String(mo).padStart(2, '0')}-${String(d).padStart(2, '0')}T${String(h).padStart(2, '0')}:${tm[2]}:00+02:00`;
+  }
+  return out;
+}
+const digitsOnly = v => String(v || '').replace(/\D/g, '');
+function ocrText(photo) {
+  return new Promise(resolve => {
+    const m = /^data:image\/(jpeg|jpg|png|webp);base64,(.+)$/.exec(photo);
+    if (!m) return resolve(null);
+    const f = path.join(os.tmpdir(), 'proof-' + crypto.randomBytes(6).toString('hex') + '.' + (m[1] === 'jpg' ? 'jpeg' : m[1]));
+    try { fs.writeFileSync(f, Buffer.from(m[2], 'base64')); } catch (e) { return resolve(null); }
+    execFile('tesseract', [f, 'stdout', '-l', 'ara+eng', '--psm', '6'], { timeout: 40000, maxBuffer: 5 * 1024 * 1024 }, (err, out) => {
+      fs.unlink(f, () => {});
+      resolve(err ? null : out);
+    });
+  });
+}
+const ocrProof = async o => { const txt = await ocrText(o.payProof); return txt ? parseProofText(txt, o.deliveryFee) : null; };
+
+async function verifyProof(id) {
+  const o = db.orders.find(x => x.id === id);
+  if (!o || o.status !== 'pending' || !o.payProof) return;
+  let why;
+  try { const r = process.env.ANTHROPIC_API_KEY ? await readProof(o.payProof) : await ocrProof(o); why = checkProof(o, r); if (!why) o.payRef = String(r.reference).trim(); } catch (e) { why = 'خطأ في القراءة'; }
+  if (why) { o.autoNote = why; touch(); return notifyAdminPending(o, why); }
+  o.status = 'accepted'; o.clientPaid = true; o.acceptedAt = Date.now(); o.autoApproved = true; delete o.autoNote; touch();
+  pushTo('driver', o.driverId, { title: '✅ ابدأ الأوردر', body: o.title, tag: 'go-' + o.id });
+  pushTo('admin', 'admin', { title: '✅ اتأكد تلقائي (قراءة الصورة)', body: o.clientName + ' — ' + o.title + ' — ' + o.deliveryFee + ' ج.م', url: '/#admin', tag: 'pay-' + o.id });
+}
+
+// ===== إشعارات الموبايل (Web Push) من غير مكتبات =====
+db.push = db.push || [];
+const VAPID_FILE = path.join(DATA_DIR, 'vapid.json');
+let vapid;
+try { vapid = JSON.parse(fs.readFileSync(VAPID_FILE, 'utf8')); } catch (e) {
+  const kp = crypto.generateKeyPairSync('ec', { namedCurve: 'prime256v1' }), j = kp.publicKey.export({ format: 'jwk' });
+  vapid = { priv: kp.privateKey.export({ type: 'pkcs8', format: 'pem' }), pub: Buffer.concat([Buffer.from([4]), Buffer.from(j.x, 'base64url'), Buffer.from(j.y, 'base64url')]).toString('base64url') };
+  try { fs.mkdirSync(DATA_DIR, { recursive: true }); fs.writeFileSync(VAPID_FILE, JSON.stringify(vapid)); } catch (e2) { console.error('VAPID:', e2.message); }
+}
+const save = () => { clearTimeout(timer); timer = setTimeout(flush, 400); };
+const hmac = (k, d) => crypto.createHmac('sha256', k).update(d).digest();
+const b64u = b => Buffer.from(b).toString('base64url');
+function encryptPush(sub, payload) {
+  const ua = Buffer.from(sub.keys.p256dh, 'base64url'), auth = Buffer.from(sub.keys.auth, 'base64url');
+  const ecdh = crypto.createECDH('prime256v1'); ecdh.generateKeys();
+  const asPub = ecdh.getPublicKey(), secret = ecdh.computeSecret(ua);
+  const ikm = hmac(hmac(auth, secret), Buffer.concat([Buffer.from('WebPush: info\0'), ua, asPub, Buffer.from([1])]));
+  const salt = crypto.randomBytes(16), prk = hmac(salt, ikm);
+  const cek = hmac(prk, Buffer.concat([Buffer.from('Content-Encoding: aes128gcm\0'), Buffer.from([1])])).subarray(0, 16);
+  const nonce = hmac(prk, Buffer.concat([Buffer.from('Content-Encoding: nonce\0'), Buffer.from([1])])).subarray(0, 12);
+  const c = crypto.createCipheriv('aes-128-gcm', cek, nonce);
+  const ct = Buffer.concat([c.update(Buffer.concat([Buffer.from(payload), Buffer.from([2])])), c.final(), c.getAuthTag()]);
+  const hdr = Buffer.alloc(21); salt.copy(hdr, 0); hdr.writeUInt32BE(4096, 16); hdr[20] = 65;
+  return Buffer.concat([hdr, asPub, ct]);
+}
+function vapidAuth(endpoint) {
+  const head = b64u(JSON.stringify({ typ: 'JWT', alg: 'ES256' }));
+  const body = b64u(JSON.stringify({ aud: new URL(endpoint).origin, exp: Math.floor(Date.now() / 1000) + 12 * 3600, sub: 'mailto:' + (process.env.VAPID_EMAIL || 'admin@fi-elsekka.app') }));
+  const sig = crypto.sign('sha256', Buffer.from(head + '.' + body), { key: vapid.priv, dsaEncoding: 'ieee-p1363' });
+  return 'vapid t=' + head + '.' + body + '.' + b64u(sig) + ', k=' + vapid.pub;
+}
+function sendPush(entry, msg) {
+  try {
+    const body = encryptPush(entry.sub, JSON.stringify(msg)), u = new URL(entry.sub.endpoint);
+    const req = https.request({ method: 'POST', hostname: u.hostname, port: u.port || 443, path: u.pathname + u.search, headers: {
+      'Content-Encoding': 'aes128gcm', 'Content-Type': 'application/octet-stream', 'Content-Length': body.length, TTL: '3600', Urgency: 'high', Authorization: vapidAuth(entry.sub.endpoint) } }, r => {
+      r.resume();
+      if (r.statusCode === 404 || r.statusCode === 410) { db.push = db.push.filter(x => x !== entry); save(); }
+    });
+    req.on('error', () => {}); req.setTimeout(10000, () => req.destroy()); req.end(body);
+  } catch (e) { console.error('push:', e.message); }
+}
+const pushTo = (role, key, msg) => db.push.filter(x => x.role === role && x.key === key).forEach(x => sendPush(x, msg));
+// أوردر جديد: لكل المناديب، ولو موقع المندوب معروف ومعدّي 8 كم منبعتلوش
+const pushDrivers = (msg, o) => db.push.filter(x => x.role === 'driver').forEach(x => { const p = online[x.key]; if (o && isLive(p) && distKm(p, o) > 8) return; sendPush(x, msg); });
+
+const routes = {
+  'GET /api/vapid': () => ({ key: vapid.pub }),
+
+  // مفتاح تتبّع شخصي للمندوب (بيستخدمه تطبيق Traccar Client عشان الموقع يوصل والشاشة مقفولة)
+  'POST /api/mytrack': b => {
+    const d = authDriver(b);
+    if (!d.trackKey) { d.trackKey = crypto.randomBytes(8).toString('hex'); save(); }
+    return { key: d.trackKey };
+  },
+
+  // اشتراك الأدمن في إشعارات التحويلات (محمي بكلمة سر الحسابات)
+  'POST /api/admin/push-subscribe': (b, q, req) => {
+    needAdmin(req);
+    const s = b.sub;
+    if (!s || typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') || !s.keys || !s.keys.p256dh || !s.keys.auth) fail(400, 'اشتراك الإشعارات غلط');
+    db.push = db.push.filter(x => x.sub.endpoint !== s.endpoint);
+    db.push.push({ role: 'admin', key: 'admin', sub: { endpoint: s.endpoint, keys: { p256dh: str(s.keys.p256dh, 200), auth: str(s.keys.auth, 100) } } });
+    db.push = db.push.slice(-2000); save();
+    return { ok: true };
+  },
+
+  'POST /api/push/subscribe': b => {
+    const s = b.sub;
+    if (!s || typeof s.endpoint !== 'string' || !s.endpoint.startsWith('https://') || !s.keys || !s.keys.p256dh || !s.keys.auth) fail(400, 'اشتراك الإشعارات غلط');
+    let role, key;
+    if (b.role === 'driver') { role = 'driver'; key = authDriver(b).id; }
+    else { role = 'client'; key = str(b.phone, 11); if (!isPhone(key)) fail(400, 'رقم الموبايل مش صحيح'); }
+    db.push = db.push.filter(x => x.sub.endpoint !== s.endpoint);
+    db.push.push({ role, key, sub: { endpoint: s.endpoint, keys: { p256dh: str(s.keys.p256dh, 200), auth: str(s.keys.auth, 100) } } });
+    db.push = db.push.slice(-2000); save();
+    return { ok: true };
+  },
+
+  'GET /api/state': (b, q) => state(q),
+
+  'POST /api/order': b => {
+    const phone = str(b.clientPhone, 11), fee = b.deliveryFee, bonus = b.bonus || 0;
+    if (str(b.clientName, 60).length < 2 || !isPhone(phone) || !str(b.title, 80) || str(b.address, 200).length < 5) fail(400, 'بيانات الأوردر ناقصة');
+    if (!isNum(b.lat) || !isNum(b.lng) || b.lat < BOUNDS.south || b.lat > BOUNDS.north || b.lng < BOUNDS.west || b.lng > BOUNDS.east) fail(400, 'المكان برّه بورسعيد وبورفؤاد');
+    if (!isNum(fee) || fee <= 0 || fee > 5000 || !isNum(bonus) || bonus < 0 || bonus > 5000) fail(400, 'السعر مش صحيح');
+    const rName = str(b.recipientName, 60), rPhone = str(b.recipientPhone, 11), pickupAddress = str(b.pickupAddress, 200);
+    if (rName.length < 2 || !isPhone(rPhone)) fail(400, 'بيانات المستلم مش صحيحة');
+    if (pickupAddress.length < 5) fail(400, 'اكتب عنوان المرسل (مكان الاستلام)');
+    const order = {
+      id: newId('o'), createdAt: Date.now(), clientName: str(b.clientName, 60), clientPhone: phone,
+      title: str(b.title, 80), area: b.area === 'بورفؤاد' ? 'بورفؤاد' : 'بورسعيد', address: str(b.address, 200),
+      lat: b.lat, lng: b.lng, deliveryFee: fee, bonus, recipientName: rName, recipientPhone: rPhone, pickupAddress, details: str(b.details, 500), status: 'new', driverId: null
+    };
+    db.orders.unshift(order); gcache.clear(); touch();   // أوردر جديد ممكن يعلّم البحث مكان جديد
+    pushDrivers({ title: '📦 أوردر جديد في ' + order.area, body: order.title, tag: 'new-' + order.id }, order);
+    return { order };
+  },
+
+  'POST /api/cancel': b => {
+    const o = findOrder(b.id);
+    if (o.clientPhone !== b.phone) fail(403, 'مش أوردرك');
+    if (o.status !== 'new' && o.status !== 'pending') fail(409, 'المندوب قبل الأوردر بالفعل');
+    db.orders = db.orders.filter(x => x.id !== o.id); touch();
+    return { ok: true };
+  },
+
+  'POST /api/register': b => {
+    const name = str(b.name, 60), phone = str(b.phone, 11);
+    if (name.split(/\s+/).length < 2 || !isPhone(phone)) fail(400, 'الاسم أو الرقم مش صحيح');
+    if (![b.idFront, b.idBack, b.selfie].every(isImg)) fail(400, 'الصور ناقصة أو كبيرة');
+    if (!/^\d{4}$/.test(String(b.pin))) fail(400, 'الرقم السري لازم يكون 4 أرقام');
+    if (db.drivers.some(d => d.phone === phone)) fail(409, 'الرقم ده متسجل قبل كده، ادخل من "عندي حساب موثّق"');
+    const salt = crypto.randomBytes(8).toString('hex');
+    const d = { id: newId('d'), name, phone, salt, pinHash: hashPin(String(b.pin), salt), tokens: [], idFront: b.idFront, idBack: b.idBack, selfie: b.selfie, verified: true, createdAt: Date.now(), payouts: [] };
+    const token = newToken(d);
+    db.drivers.push(d); touch();
+    return { driver: pub(d), token };
+  },
+
+  'POST /api/login': b => {
+    const phone = str(b.phone, 11), f = fails[phone] || { n: 0, until: 0 };
+    if (f.until > Date.now()) fail(429, 'الحساب مقفول مؤقتًا بسبب محاولات غلط، جرّب بعد شوية');
+    const d = db.drivers.find(x => x.phone === phone) || fail(404, 'مفيش حساب موثّق بالرقم ده');
+    const ok = d.pinHash && /^\d{4}$/.test(String(b.pin)) && crypto.timingSafeEqual(Buffer.from(hashPin(String(b.pin), d.salt)), Buffer.from(d.pinHash));
+    if (!ok) {
+      f.n++;
+      if (f.n >= 5) { f.until = Date.now() + 15 * 60000; f.n = 0; }
+      fails[phone] = f;
+      fail(403, 'الرقم السري غلط');
+    }
+    delete fails[phone];
+    const token = newToken(d); touch();
+    return { driver: pub(d), token };
+  },
+
+  // المندوب بيقدّم عرض سعر (بدل القبول المباشر)
+  'POST /api/offer': b => {
+    const d = authDriver(b), o = findOrder(b.id);
+    if (o.status !== 'new') fail(409, 'الأوردر ده اتاخد أو اتلغى');
+    if (!isNum(b.price) || b.price <= 0 || b.price > 5000) fail(400, 'السعر مش صحيح');
+    o.offers = (o.offers || []).filter(x => x.driverId !== d.id);
+    o.offers.push({ driverId: d.id, price: b.price, at: Date.now() });
+    if (isNum(b.lat) && isNum(b.lng)) online[d.id] = { lat: b.lat, lng: b.lng, t: Date.now() };
+    touch();
+    pushTo('client', o.clientPhone, { title: '💰 عرض جديد على أوردرك', body: d.name + ' — ' + b.price + ' ج.م', tag: 'offer-' + o.id });
+    return { ok: true };
+  },
+
+  // العميل بيختار مندوب، والسعر بيبقى سعر عرضه، وبعدها يحوّل
+  'POST /api/choose': b => {
+    const o = findOrder(b.id);
+    if (o.clientPhone !== b.phone) fail(403, 'مش أوردرك');
+    if (o.status !== 'new') fail(409, 'الأوردر مش متاح للاختيار');
+    const of = (o.offers || []).find(x => x.driverId === b.driverId) || fail(404, 'العرض ده مش موجود');
+    findDriver(of.driverId);
+    o.driverId = of.driverId; o.deliveryFee = of.price; o.status = 'pending'; o.offers = []; o.chosenAt = Date.now();
+    { let c; do { c = String(1000 + crypto.randomInt(9000)); } while (db.orders.some(x => x.status === 'pending' && x.payCode === c)); o.payCode = c; }
+    touch();
+    pushTo('driver', o.driverId, { title: '✅ العميل اختارك', body: o.title + ' — مستني تأكيد التحويل وتبدأ', tag: 'chosen-' + o.id });
+    return { ok: true };
+  },
+
+  // تم استلام الأوردر: ساعتها بس موقع العميل بالظبط بيظهر للمندوب
+  'POST /api/pickup': b => {
+    const d = authDriver(b), o = findOrder(b.id);
+    if (o.driverId !== d.id || o.status !== 'accepted') fail(403, 'مش أوردرك');
+    o.picked = true; o.pickedAt = Date.now(); touch();
+    pushTo('client', o.clientPhone, { title: '📦 المندوب استلم أوردرك', body: 'جايلك في الطريق، تابعه على الخريطة', tag: 'pick-' + o.id });
+    return { ok: true };
+  },
+
+  'POST /api/pos': b => {
+    const d = authDriver(b);
+    if (!isNum(b.lat) || !isNum(b.lng)) fail(400, 'موقع غلط');
+    online[d.id] = { lat: b.lat, lng: b.lng, t: Date.now() };
+    const acc = isNum(b.acc) ? Math.round(b.acc) : null;
+    for (const o of db.orders) if (o.driverId === d.id && o.status === 'accepted') pos[o.id] = { lat: b.lat, lng: b.lng, acc, t: Date.now() };
+    return { ok: true };
+  },
+
+  'POST /api/proof': b => {
+    const d = authDriver(b), o = findOrder(b.id);
+    if (o.driverId !== d.id || o.status !== 'accepted') fail(403, 'مش أوردرك');
+    if (!o.picked) fail(400, 'اضغط تم استلام الأوردر الأول');
+    if (!isImg(b.photo)) fail(400, 'الصورة مش صالحة، صوّرها تاني');
+    o.proofPhoto = b.photo; o.proofAt = Date.now(); touch();
+    return { ok: true };
+  },
+
+  'POST /api/deliver': b => {
+    const d = authDriver(b), o = findOrder(b.id);
+    if (o.driverId !== d.id || o.status !== 'accepted') fail(403, 'مش أوردرك');
+    if (!o.proofPhoto) fail(400, 'صوّر الأوردر وهو مقفول الأول');
+    o.status = 'delivered'; o.deliveredAt = Date.now(); delete pos[o.id]; touch();
+    pushTo('client', o.clientPhone, { title: '🎉 وصل أوردرك', body: o.title, tag: 'done-' + o.id });
+    return { ok: true };
+  },
+
+  'POST /api/payreq': b => {
+    const d = authDriver(b), now = Date.now();
+    for (const o of db.orders) if (o.driverId === d.id && o.status === 'delivered' && !o.paid && !o.payReq) { o.payReq = true; o.payReqAt = now; }
+    touch();
+    return { ok: true };
+  },
+
+  'POST /api/feedback': (b, q, req) => {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+    limit('fb' + ip, 5, 3600000);
+    const text = str(b.text, 1000);
+    if (text.length < 5) fail(400, 'اكتب رسالتك');
+    db.feedback.unshift({ id: newId('f'), kind: b.kind === 'suggestion' ? 'suggestion' : 'complaint', name: str(b.name, 60), phone: str(b.phone, 11), text, at: Date.now(), done: false });
+    db.feedback = db.feedback.slice(0, 500); touch();
+    return { ok: true };
+  },
+
+  'POST /api/admin/feedback-done': (b, q, req) => {
+    needAdmin(req);
+    const f = db.feedback.find(x => x.id === b.id) || fail(404, 'مش موجود');
+    f.done = !!b.value; touch();
+    return { ok: true };
+  },
+
+  'GET /api/admin': (b, q, req) => {
+    needAdmin(req);
+    return {
+      orders: db.orders.filter(o => o.status === 'delivered').map(({ proofPhoto, ...rest }) => rest),
+      pending: db.orders.filter(o => o.status === 'pending'),
+      drivers: db.drivers.map(pub),
+      feedback: db.feedback,
+      places: db.places
+    };
+  },
+
+  'POST /api/admin/pay': (b, q, req) => {
+    needAdmin(req);
+    const d = findDriver(b.driverId), now = Date.now();
+    const list = db.orders.filter(o => o.driverId === d.id && o.status === 'delivered' && !o.paid);
+    const amount = list.reduce((s, o) => s + o.deliveryFee + (o.bonus || 0), 0);
+    if (!amount) fail(409, 'مفيش مستحقات');
+    list.forEach(o => { o.paid = true; o.paidAt = now; });
+    d.payouts.push({ amount, at: now }); touch();
+    return { ok: true, amount };
+  },
+
+  'POST /api/paid': b => {
+    const o = findOrder(b.id);
+    if (o.clientPhone !== b.phone) fail(403, 'مش أوردرك');
+    if (o.status !== 'pending') fail(409, 'الأوردر ده اتأكد قبل كده');
+    if (!isImg(b.photo)) fail(400, 'صورة التحويل مش صالحة، ارفع سكرين شوت JPG أو PNG');
+    const h = crypto.createHash('sha256').update(b.photo).digest('hex');
+    if (db.orders.some(x => x.payHash === h)) fail(409, 'الصورة دي اتستخدمت قبل كده، ارفع صورة التحويل الحالي');
+    o.payHash = h;
+    o.payProof = b.photo; o.payProofAt = Date.now(); delete o.rejected; touch();
+    if (isTrusted(o.clientPhone) && process.env.AUTO_VERIFY !== 'off' && autoToday(o.clientPhone) < 5) verifyProof(o.id);
+    else notifyAdminPending(o, '');
+    return { ok: true };
+  },
+
+  'POST /api/admin/approve': (b, q, req) => {
+    needAdmin(req);
+    const o = findOrder(b.id);
+    if (o.status !== 'pending') fail(409, 'الأوردر مش في انتظار تأكيد');
+    o.status = 'accepted'; o.clientPaid = true; o.acceptedAt = Date.now(); touch();
+    pushTo('driver', o.driverId, { title: '✅ التحويل اتأكد، ابدأ الأوردر', body: o.title, tag: 'go-' + o.id });
+    return { ok: true };
+  },
+
+  'POST /api/admin/reject': (b, q, req) => {
+    needAdmin(req);
+    const o = findOrder(b.id);
+    if (o.status !== 'pending') fail(409, 'الأوردر مش في انتظار تأكيد');
+    delete o.payProof; o.rejected = true; o.wasRejected = true; touch();
+    return { ok: true };
+  },
+
+  'POST /api/admin/clientpaid': (b, q, req) => {
+    needAdmin(req);
+    findOrder(b.id).clientPaid = !!b.value; touch();
+    return { ok: true };
+  },
+
+  // أماكن محفوظة (مساكن، كمبوندات، علامات مشهورة) البحث بيدوّر عليها الأول وبيطلّعها بدقة
+  'POST /api/admin/place': (b, q, req) => {
+    needAdmin(req);
+    const name = str(b.name, 80), lat = Number(b.lat), lng = Number(b.lng);
+    if (name.length < 2) fail(400, 'اكتب اسم المكان');
+    if (!isNum(lat) || !isNum(lng) || !inBounds(lat, lng)) fail(400, 'الإحداثيات مش صحيحة أو برّه بورسعيد وبورفؤاد');
+    const aliases = String(b.aliases || '').split(/[،,\n]/).map(x => str(x, 80)).filter(Boolean).slice(0, 10);
+    db.places = db.places.filter(x => x.name !== name);
+    db.places.push({ name, lat, lng, aliases, at: Date.now() });
+    gcache.clear(); touch();
+    return { ok: true, places: db.places };
+  },
+
+  'POST /api/admin/place-delete': (b, q, req) => {
+    needAdmin(req);
+    db.places = db.places.filter(x => x.name !== b.name);
+    gcache.clear(); touch();
+    return { ok: true, places: db.places };
+  }
+};
+
+const MIME = { '.webmanifest': 'application/manifest+json', '.html': 'text/html; charset=utf-8', '.js': 'text/javascript', '.css': 'text/css', '.png': 'image/png', '.json': 'application/json' };
+
+const SEC = { 'X-Content-Type-Options': 'nosniff', 'Referrer-Policy': 'strict-origin-when-cross-origin' };
+// ضغط gzip للنصوص الكبيرة (الصفحة والـ JSON) عشان التحميل يبقى أخف بكتير
+function gz(res, status, headers, body, compressible = true) {
+  const buf = Buffer.isBuffer(body) ? body : Buffer.from(body);
+  const ae = String((res.req && res.req.headers['accept-encoding']) || '');
+  if (compressible && buf.length > 1024 && /\bgzip\b/.test(ae)) {
+    return zlib.gzip(buf, (e, z) => {
+      if (e) { res.writeHead(status, headers); return res.end(buf); }
+      res.writeHead(status, { ...headers, 'Content-Encoding': 'gzip', Vary: 'Accept-Encoding' }); res.end(z);
+    });
+  }
+  res.writeHead(status, headers); res.end(buf);
+}
+function send(res, status, obj) {
+  gz(res, status, { ...SEC, 'Content-Type': 'application/json; charset=utf-8', 'Cache-Control': 'no-store' }, JSON.stringify(obj));
+}
+
+// تحميل صورة واحدة عند الطلب (صورة الأوردر / التحويل / سيلفي وبطاقة المندوب) بنفس صلاحيات الـ state
+function handleImg(req, res, url) {
+  try {
+    const [, , , kind, rawId] = url.pathname.split('/'), id = decodeURIComponent(rawId || ''), q = url.searchParams, phone = q.get('phone') || '';
+    const dr = db.drivers.find(d => d.id === q.get('driver')), did = dr && (dr.tokens || []).includes(q.get('token')) ? dr.id : '';
+    let data = null;
+    if (kind === 'proof' || kind === 'pay') {
+      const o = db.orders.find(x => x.id === id);
+      if (o && ((phone && o.clientPhone === phone) || (did && o.driverId === did))) data = kind === 'proof' ? o.proofPhoto : o.payProof;
+    } else if (kind === 'selfie' || kind === 'idFront' || kind === 'idBack') {
+      const d = db.drivers.find(x => x.id === id);
+      if (d && ((did && did === d.id) || (phone && db.orders.some(o => o.clientPhone === phone && o.driverId === d.id && o.status === 'accepted')))) data = d[kind];
+    }
+    const m = typeof data === 'string' && /^data:(image\/(?:jpeg|jpg|png|webp));base64,(.+)$/.exec(data);
+    if (!m) { res.writeHead(404, SEC); return res.end(); }
+    res.writeHead(200, { ...SEC, 'Content-Type': m[1], 'Cache-Control': 'private, max-age=86400' });
+    res.end(Buffer.from(m[2], 'base64'));
+  } catch (e) { res.writeHead(500); res.end(); }
+}
+
+function readBody(req) {
+  return new Promise((resolve, reject) => {
+    let size = 0; const chunks = [];
+    req.on('data', c => {
+      size += c.length;
+      if (size > MAX_BODY) { reject(Object.assign(new Error('الطلب كبير'), { status: 413 })); req.destroy(); return; }
+      chunks.push(c);
+    });
+    req.on('end', () => {
+      try { resolve(JSON.parse(Buffer.concat(chunks).toString() || '{}')); }
+      catch (e) { reject(Object.assign(new Error('طلب غلط'), { status: 400 })); }
+    });
+    req.on('error', reject);
+  });
+}
+
+// إعدادات الخرائط من متغيرات البيئة (GOOGLE_MAPS_API_KEY, TILE_URL, SAT_URL, TILE_ATTR)
+function mapConfig(res) {
+  const cfg = {
+    googleKey: process.env.GOOGLE_MAPS_API_KEY || '',
+    street: process.env.TILE_URL || '',
+    sat: process.env.SAT_URL || '',
+    attr: process.env.TILE_ATTR || ''
+  };
+  res.writeHead(200, { ...SEC, 'Content-Type': 'text/javascript; charset=utf-8', 'Cache-Control': 'no-cache' });
+  res.end('window.MAPCFG=' + JSON.stringify(cfg) + ';');
+}
+
+// حساب مسار الطرق الفعلي من Google Routes API
+function handleRoute(req, res, url) {
+  const key = process.env.GOOGLE_MAPS_API_KEY || '';
+  const q = new URLSearchParams(url.search);
+  const oLat = Number(q.get('olat')), oLng = Number(q.get('olng'));
+  const dLat = Number(q.get('dlat')), dLng = Number(q.get('dlng'));
+  if (!key || !isNum(oLat) || !isNum(oLng) || !isNum(dLat) || !isNum(dLng)) {
+    return send(res, 200, { fallback: true });
+  }
+
+  const payload = JSON.stringify({
+    origin: { location: { latLng: { latitude: oLat, longitude: oLng } } },
+    destination: { location: { latLng: { latitude: dLat, longitude: dLng } } },
+    travelMode: 'DRIVE',
+    routingPreference: 'TRAFFIC_AWARE'
+  });
+
+  const apiReq = https.request('https://routes.googleapis.com/directions/v2:computeRoutes', {
+    method: 'POST',
+    headers: {
+      'Content-Type': 'application/json',
+      'X-Goog-Api-Key': key,
+      'X-Goog-FieldMask': 'routes.duration,routes.distanceMeters,routes.polyline.encodedPolyline'
+    }
+  }, apiRes => {
+    let raw = '';
+    apiRes.on('data', c => raw += c);
+    apiRes.on('end', () => {
+      try {
+        const j = JSON.parse(raw);
+        const r = j.routes && j.routes[0];
+        if (!r || !r.polyline) return send(res, 200, { fallback: true });
+        send(res, 200, {
+          encodedPolyline: r.polyline.encodedPolyline,
+          distanceMeters: r.distanceMeters || 0,
+          duration: r.duration || ''
+        });
+      } catch (e) {
+        send(res, 200, { fallback: true });
+      }
+    });
+  });
+
+  apiReq.on('error', () => send(res, 200, { fallback: true }));
+  apiReq.write(payload);
+  apiReq.end();
+}
+
+// ===== البحث عن عنوان (نسخة دقيقة) =====
+// تطبيع عربي (أ/إ/آ، ة/ه، ى/ي، أرقام، "ال") + تجاهل كلمات زي "شارع/عمارة/بجوار" + أكتر من مصدر بالتوازي
+// (جوجل لو فيه مفتاح، Photon، Nominatim، وOverpass اللي بيدوّر على اسم الشارع/المكان بالاسم العربي مباشرة)
+// وبعدين ترتيب النتايج بمدى تطابقها مع اللي العميل كتبه (مع تسامح مع الأخطاء الإملائية البسيطة).
+const gcache = new Map();
+let geoSlot = 0;
+const GCENTER = { 'بورسعيد': { lat: 31.2653, lng: 32.3019 }, 'بورفؤاد': { lat: 31.2550, lng: 32.3190 } };
+const getJSON = (u, opt = {}) => new Promise(resolve => {
+  let r;
+  try {
+    r = https.request(u, { method: opt.method || 'GET', headers: { 'User-Agent': 'fi-elsekka/1.0 (delivery app, Port Said)', 'Accept-Language': 'ar', ...(opt.headers || {}) } }, res => {
+      const ch = []; res.on('data', c => ch.push(c));
+      res.on('end', () => { try { resolve(JSON.parse(Buffer.concat(ch).toString())); } catch (e) { resolve(null); } });
+    });
+  } catch (e) { return resolve(null); }
+  r.on('error', () => resolve(null)); r.setTimeout(opt.timeout || 9000, () => { r.destroy(); resolve(null); });
+  if (opt.body) r.write(opt.body);
+  r.end();
+});
+const inBounds = (lat, lng) => lat >= BOUNDS.south && lat <= BOUNDS.north && lng >= BOUNDS.west && lng <= BOUNDS.east;
+
+/* ----- تطبيع النص العربي ----- */
+const AR_DIGITS = s => String(s || '').replace(/[٠-٩]/g, d => '٠١٢٣٤٥٦٧٨٩'.indexOf(d)).replace(/[۰-۹]/g, d => '۰۱۲۳۴۵۶۷۸۹'.indexOf(d));
+const MONTHS_N = 'يناير|فبراير|مارس|ابريل|مايو|يونيو|يوليو|يوليه|اغسطس|سبتمبر|اكتوبر|نوفمبر|ديسمبر';
+function normAr(s) {
+  return AR_DIGITS(s).toLowerCase()
+    .replace(/[\u064B-\u065F\u0670\u0640]/g, '')
+    .replace(/[أإآٱ]/g, 'ا').replace(/ى/g, 'ي').replace(/ة/g, 'ه').replace(/ؤ/g, 'و').replace(/ئ/g, 'ي')
+    .replace(/[^\p{L}\p{N}\s]/gu, ' ')
+    .replace(/بور\s+(?=سعيد|فواد)/g, 'بور')                                   // "بور سعيد" = "بورسعيد"
+    .replace(new RegExp('(\\d+)\\s*(' + MONTHS_N + ')', 'g'), '$1$2')          // "26 يوليو" = كلمة واحدة
+    .replace(/\s+/g, ' ').trim();
+}
+const NOISE = new Set(('شارع ش ش. عماره برج رقم بجوار بجانب امام خلف قدام ورا الدور دور شقه محل منطقه حي قسم مدينه محافظه ' +
+  'بورسعيد بورفواد مصر عند علي في من الي ال تقاطع ناصيه مع و').split(' '));
+const stem = t => (t.length > 4 && t.startsWith('ال') ? t.slice(2) : t);
+function geoParse(q) {
+  const words = normAr(q).split(' ').filter(Boolean);
+  const nums = words.filter(w => /^\d+$/.test(w));
+  const tokens = words.filter(w => !/^\d+$/.test(w) && !NOISE.has(w) && w.length > 1).map(stem);
+  return { tokens, nums };
+}
+function lev(a, b) {   // مسافة التعديل (للأخطاء الإملائية)
+  if (Math.abs(a.length - b.length) > 2) return 9;
+  const d = Array.from({ length: a.length + 1 }, (_, i) => [i]);
+  for (let j = 1; j <= b.length; j++) d[0][j] = j;
+  for (let i = 1; i <= a.length; i++) for (let j = 1; j <= b.length; j++)
+    d[i][j] = Math.min(d[i - 1][j] + 1, d[i][j - 1] + 1, d[i - 1][j - 1] + (a[i - 1] === b[j - 1] ? 0 : 1));
+  return d[a.length][b.length];
+}
+// نسبة تطابق كلمات العميل مع نص النتيجة (0 → 1)
+// كلمات عامة (مساكن، مسجد، صيدلية...): وزنها قليل، لأن الاسم المميّز هو اللي بيحدد المكان (الفيروز، الزهور...)
+const GENERIC = new Set('مساكن مجمع كمبوند مشروع مدرسه مسجد جامع صيدليه مستشفي عياده مطعم كافيه محطه مركز نادي ميدان كوبري حديقه منطقه سوق بنزينه قطعه مربع'.split(' '));
+const wOf = t => (GENERIC.has(t) ? 0.35 : 1);
+function textScore(tokens, candText) {
+  if (!tokens.length) return 0;
+  const words = normAr(candText).split(' ').map(stem);
+  let hit = 0, total = 0;
+  for (const t of tokens) {
+    const w = wOf(t); total += w;
+    if (words.includes(t)) hit += w;
+    else if (t.length >= 4 && words.some(x => x.length >= 4 && (x.startsWith(t) || t.startsWith(x)))) hit += 0.75 * w;
+    else if (t.length >= 5 && words.some(x => x.length >= 5 && lev(x, t) <= 1)) hit += 0.8 * w;
+  }
+  return hit / total;
+}
+// أهم كلمة في العنوان (الاسم المميّز مش الكلمة العامة)
+const keyTokens = tokens => tokens.slice().sort((a, b) => (wOf(b) - wOf(a)) || (b.length - a.length));
+
+/* ----- أماكن محفوظة ومتعلَّمة من الأوردرات (ده اللي بيحل الأماكن اللي OpenStreetMap مش عارفها زي "مساكن الفيروز") ----- */
+db.places = db.places || [];
+function localSearch(p, label) {
+  const out = [];
+  if (!p.tokens.some(t => !GENERIC.has(t))) return out;
+  // 1) أماكن ضافها الأدمن بإيده: أدق مصدر
+  for (const pl of db.places) {
+    const ts = textScore(p.tokens, pl.name + ' ' + (pl.aliases || []).join(' '));
+    if (ts >= 0.7) out.push({ name: pl.name, lat: pl.lat, lng: pl.lng, kind: 'poi', trust: true, src: 'saved' });
+  }
+  // 2) أماكن اتعلّمت من أوردرات حقيقية: لازم عميلين مختلفين يحطّوا الدبوس في نفس المنطقة (150 متر)
+  const groups = [];
+  for (const o of db.orders) {
+    if (!isNum(o.lat) || !isNum(o.lng) || !o.address || !inBounds(o.lat, o.lng)) continue;
+    if (textScore(p.tokens, o.address) < 0.7) continue;
+    const g = groups.find(x => distKm(x.c, o) < 0.15);
+    if (g) { g.list.push(o); g.phones.add(o.clientPhone); } else groups.push({ c: { lat: o.lat, lng: o.lng }, list: [o], phones: new Set([o.clientPhone]) });
+  }
+  const g = groups.filter(x => x.phones.size >= 2).sort((a, b) => b.list.length - a.list.length)[0];
+  if (g) {
+    const med = k => { const v = g.list.map(o => o[k]).sort((a, b) => a - b); return v[Math.floor(v.length / 2)]; };
+    out.push({ name: label, lat: med('lat'), lng: med('lng'), kind: 'poi', trust: true, src: 'learned' });   // الاسم من كلام العميل نفسه، مش من عنوان عميل تاني
+  }
+  return out;
+}
+
+/* ----- المصادر ----- */
+async function googleSearch(text) {
+  const key = process.env.GOOGLE_MAPS_API_KEY;
+  if (!key) return [];
+  const j = await getJSON('https://maps.googleapis.com/maps/api/geocode/json?language=ar&region=eg&components=country:EG&bounds=' + BOUNDS.south + ',' + BOUNDS.west + '%7C' + BOUNDS.north + ',' + BOUNDS.east + '&address=' + encodeURIComponent(text) + '&key=' + key);
+  return ((j && j.results) || []).map(r => {
+    const lt = r.geometry.location_type, good = !r.partial_match && (lt === 'ROOFTOP' || lt === 'RANGE_INTERPOLATED');
+    return { name: r.formatted_address, lat: r.geometry.location.lat, lng: r.geometry.location.lng, kind: good ? 'house' : 'area', trust: good, src: 'google' };
+  });
+}
+async function photonSearch(text, ac) {
+  const j = await getJSON('https://photon.komoot.io/api/?limit=8&lat=' + ac.lat + '&lon=' + ac.lng + '&bbox=' + [BOUNDS.west, BOUNDS.south, BOUNDS.east, BOUNDS.north].join(',') + '&q=' + encodeURIComponent(text));
+  return ((j && j.features) || []).map(f => {
+    const p = f.properties || {}, c = (f.geometry && f.geometry.coordinates) || [];
+    const kind = p.housenumber || p.osm_key === 'building' ? 'house' : ['amenity', 'shop', 'tourism', 'office', 'leisure', 'healthcare', 'craft'].includes(p.osm_key) ? 'poi' : p.osm_key === 'highway' ? 'street' : 'area';
+    const name = [p.housenumber, p.name, p.street, p.district || p.locality, p.city].filter(Boolean).join('، ');
+    return { name, lat: Number(c[1]), lng: Number(c[0]), kind, src: 'photon' };
+  });
+}
+async function nominatimSearch(text) {
+  const wait = geoSlot + 1100 - Date.now(); geoSlot = Math.max(Date.now(), geoSlot + 1100);   // OpenStreetMap: طلب واحد في الثانية
+  if (wait > 0) await new Promise(r => setTimeout(r, wait));
+  const j = await getJSON('https://nominatim.openstreetmap.org/search?format=jsonv2&limit=8&accept-language=ar&countrycodes=eg&bounded=1&viewbox=' + [BOUNDS.west, BOUNDS.north, BOUNDS.east, BOUNDS.south].join(',') + '&q=' + encodeURIComponent(text));
+  return (Array.isArray(j) ? j : []).map(r => {
+    const kind = Number(r.place_rank) >= 28 || r.category === 'building' ? 'house' : ['amenity', 'shop', 'tourism', 'office', 'leisure'].includes(r.category) ? 'poi' : r.category === 'highway' ? 'street' : 'area';
+    return { name: r.display_name, lat: Number(r.lat), lng: Number(r.lon), kind, src: 'osm' };
+  });
+}
+// Overpass: بيدوّر بالاسم العربي نفسه (بيتسامح مع أ/إ/ا و ة/ه و ى/ي) جوه بورسعيد وبورفؤاد، وبيدوّر على رقم العمارة لو متسجّل
+const reAr = t => t.replace(/[.*+?^${}()|[\]\\"]/g, '\\$&').replace(/ا/g, '[اأإآ]').replace(/ه/g, '[هة]').replace(/ي/g, '[يىئ]').replace(/و/g, '[وؤ]').replace(/^(\d+)/, '$1 ?');
+async function overpassSearch(tokens, nums) {
+  const toks = tokens.filter(t => t.length >= 3).slice(0, 2);   // الأهم الأول (الاسم المميّز قبل الكلمة العامة)
+  if (!toks.length) return [];
+  const bb = BOUNDS.south + ',' + BOUNDS.west + ',' + BOUNDS.north + ',' + BOUNDS.east;
+  const nameKey = '[~"^name(:ar)?$"~"';
+  let q = '[out:json][timeout:12];(nwr' + toks.map(t => nameKey + reAr(t) + '"]').join('') + '(' + bb + ');';
+  if (nums.length) q += 'nwr["addr:housenumber"="' + nums[0].replace(/\D/g, '') + '"][~"^addr:street(:ar)?$"~"' + reAr(toks[0]) + '"](' + bb + ');';
+  q += ');out center tags 40;';
+  const body = 'data=' + encodeURIComponent(q), hdr = { 'Content-Type': 'application/x-www-form-urlencoded', 'Content-Length': Buffer.byteLength(body) };
+  let j = await getJSON('https://overpass-api.de/api/interpreter', { method: 'POST', headers: hdr, body, timeout: 14000 });
+  if (!j) j = await getJSON('https://overpass.kumi.systems/api/interpreter', { method: 'POST', headers: hdr, body, timeout: 14000 });
+  const out = [];
+  for (const el of (j && j.elements) || []) {
+    const t = el.tags || {}, lat = el.lat != null ? el.lat : el.center && el.center.lat, lng = el.lon != null ? el.lon : el.center && el.center.lon;
+    const nm = t['name:ar'] || t.name, st = t['addr:street:ar'] || t['addr:street'];
+    if (lat == null || lng == null || (!nm && !t['addr:housenumber'])) continue;
+    const kind = t['addr:housenumber'] ? 'house' : t.highway ? 'street' : t.place ? 'area' : (t.amenity || t.shop || t.tourism || t.office || t.building || t.leisure) ? 'poi' : 'area';
+    const name = t['addr:housenumber'] ? [t['addr:housenumber'], st || nm, t['addr:suburb'], t['addr:city']].filter(Boolean).join('، ') : [nm, st, t['addr:suburb'] || t['is_in']].filter(Boolean).join('، ');
+    out.push({ name, lat: Number(lat), lng: Number(lng), kind, src: 'overpass' });
+  }
+  return out;
+}
+
+/* ----- التجميع والترتيب ----- */
+// من الأدق للأقرب: العنوان كامل، بعدين من غير الأرقام، بعدين أطول كلمتين، بعدين أطول كلمة
+function geoVariants(q, area, p) {
+  const full = AR_DIGITS(q).replace(/[،,؛;]+/g, ' ').replace(/\s+/g, ' ').trim();
+  const w = keyTokens(p.tokens);
+  const list = [full, p.tokens.join(' '), w.slice(0, 2).join(' '), w[0] || ''];
+  return [...new Set(list.filter(x => x && x.length >= 3))].slice(0, 4)
+    .map(x => (/بور\s?سعيد|بور\s?فؤاد/.test(x) ? x : x + ' ' + area));
+}
+const KIND_BONUS = { house: 0.15, poi: 0.1, street: 0.03, area: 0 };
+async function handleGeocode(req, res, url) {
+  try {
+    const ip = String(req.headers['x-forwarded-for'] || req.socket.remoteAddress).split(',')[0].trim();
+    limit('geo' + ip, 40, 60000);
+    const q = str(url.searchParams.get('q'), 150), area = url.searchParams.get('area') === 'بورفؤاد' ? 'بورفؤاد' : 'بورسعيد';
+    if (q.length < 3) return send(res, 200, { results: [], exact: false });
+    const ck = area + '|' + normAr(q), hit = gcache.get(ck);
+    if (hit && Date.now() - hit.t < 86400000) return send(res, 200, hit.v);
+
+    const ac = GCENTER[area], p = geoParse(q), vs = geoVariants(q, area, p);
+    let all = [], best = 0;
+    // الأول: الأماكن المحفوظة والمتعلَّمة (لو لقينا مكان مؤكد منها، مش محتاجين نسأل حد بره)
+    for (const r of localSearch(p, q)) { r.ts = 1; r.score = 2; all.push(r); best = 1; }
+    const key = keyTokens(p.tokens);
+    for (let i = 0; i < vs.length && best < 0.6; i++) {
+      const jobs = [googleSearch(vs[i]), photonSearch(vs[i], ac), nominatimSearch(vs[i])];
+      if (i === 0) jobs.push(overpassSearch(key, p.nums));
+      else if (i === vs.length - 1 || i === 2) jobs.push(overpassSearch(key.slice(0, 1), []));
+      const got = (await Promise.all(jobs.map(j => j.catch(() => [])))).flat()
+        .filter(r => r && isNum(r.lat) && isNum(r.lng) && inBounds(r.lat, r.lng));
+      for (const r of got) {
+        const ts = r.trust ? Math.max(0.7, textScore(p.tokens, r.name)) : textScore(p.tokens, r.name);
+        const near = distKm(ac, r) <= 8 ? 0.06 : 0;
+        r.score = Math.min(1, ts + (ts > 0.3 ? KIND_BONUS[r.kind] || 0 : 0)) + near;
+        r.ts = ts;
+        best = Math.max(best, ts);
+      }
+      all = all.concat(got);
+    }
+    // شيل المكرر (نفس المكان تقريبًا) وخد الأحسن
+    all.sort((a, b) => b.score - a.score);
+    const seen = [], results = [];
+    for (const r of all) {
+      if (seen.some(s => distKm(s, r) < 0.06 && (normAr(s.name) === normAr(r.name) || s.kind === r.kind))) continue;
+      seen.push(r);
+      results.push({ name: r.name, lat: r.lat, lng: r.lng, kind: r.kind, exact: (r.trust || (r.ts >= 0.6 && (r.kind === 'house' || r.kind === 'poi'))) && r.ts >= 0.5 });
+      if (results.length >= 5) break;
+    }
+    const v = { results, exact: !!(results[0] && results[0].exact) };
+    if (results.length) { if (gcache.size > 500) gcache.delete(gcache.keys().next().value); gcache.set(ck, { t: Date.now(), v }); }
+    send(res, 200, v);
+  } catch (e) { send(res, e.status || 500, { error: e.status ? e.message : 'تعذّر البحث عن العنوان' }); }
+}
+
+function serveStatic(pathname, res) {
+  if (pathname === '/config.js') return mapConfig(res);
+  let p;
+  try { p = decodeURIComponent(pathname); } catch (e) { fail(400, 'رابط غلط'); }
+  const file = path.normalize(path.join(PUBLIC, p === '/' ? 'index.html' : p));
+  if (!file.startsWith(PUBLIC)) fail(403, 'ممنوع');
+  fs.stat(file, (e1, st) => {
+    if (e1 || !st.isFile()) return send(res, 404, { error: 'مش موجود' });
+    const etag = '"' + st.size + '-' + Math.round(st.mtimeMs) + '"', ext = path.extname(file);
+    const hdr = { ...SEC, 'Content-Type': MIME[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache', ETag: etag };
+    if (res.req && res.req.headers['if-none-match'] === etag) { res.writeHead(304, hdr); return res.end(); }   // مفيش تغيير: ما نبعتش الملف تاني
+    fs.readFile(file, (err, data) => err ? send(res, 404, { error: 'مش موجود' }) : gz(res, 200, hdr, data, ext !== '.png'));
+  });
+}
+
+// استقبال موقع من تطبيق Traccar Client (بروتوكول OsmAnd أو JSON) من غير تسجيل دخول، بمفتاح التتبّع بس
+function handleTrack(req, res, url) {
+  let raw = '';
+  req.on('data', c => { raw += c; if (raw.length > 20000) req.destroy(); });
+  req.on('end', () => {
+    try {
+      const q = new URLSearchParams(url.search);
+      let id = q.get('id') || q.get('deviceid'), lat = Number(q.get('lat')), lng = Number(q.get('lon') || q.get('lng'));
+      if (raw.trim().startsWith('{')) {
+        const j = JSON.parse(raw), c = (j.location && j.location.coords) || {};
+        id = id || j.device_id; if (!isNum(lat)) lat = Number(c.latitude); if (!isNum(lng)) lng = Number(c.longitude);
+      } else if (raw.includes('=')) {
+        const bp = new URLSearchParams(raw);
+        id = id || bp.get('id'); if (!isNum(lat)) lat = Number(bp.get('lat')); if (!isNum(lng)) lng = Number(bp.get('lon'));
+      }
+      const d = id && db.drivers.find(x => x.trackKey && x.trackKey === String(id));
+      if (!d || !isNum(lat) || !isNum(lng) || Math.abs(lat) > 90 || Math.abs(lng) > 180) { res.writeHead(400); return res.end('bad'); }
+      online[d.id] = { lat, lng, t: Date.now() };
+      for (const o of db.orders) if (o.driverId === d.id && o.status === 'accepted') pos[o.id] = { lat, lng, t: Date.now() };
+      res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('OK');
+    } catch (e) { res.writeHead(400); res.end('bad'); }
+  });
+}
+
+async function app(req, res) {
+  try {
+    const url = new URL(req.url, 'http://localhost');
+    if (url.pathname === '/api/track' && (req.method === 'GET' || req.method === 'POST')) return handleTrack(req, res, url);
+    if (url.pathname === '/api/route' && req.method === 'GET') return handleRoute(req, res, url);
+    if (url.pathname.startsWith('/api/img/') && req.method === 'GET') return handleImg(req, res, url);
+    if (url.pathname === '/api/geocode' && req.method === 'GET') return handleGeocode(req, res, url);
+    if (url.pathname.startsWith('/api/')) {
+      const handler = routes[req.method + ' ' + url.pathname] || fail(404, 'مش موجود');
+      const body = req.method === 'POST' ? await readBody(req) : {};
+      return send(res, 200, handler(body, url.searchParams, req));
+    }
+    serveStatic(url.pathname, res);
+  } catch (e) {
+    if (!e.status) console.error(e);
+    send(res, e.status || 500, { error: e.status ? e.message : 'خطأ في السيرفر' });
+  }
+}
+
+const tlsFiles = [path.join(CERT_DIR, 'key.pem'), path.join(CERT_DIR, 'cert.pem')];
+const hasTls = tlsFiles.every(f => fs.existsSync(f));
+
+if (hasTls) {
+  // HTTPS مباشر بشهادتك + تحويل أي طلب HTTP لـ HTTPS
+  https.createServer({ key: fs.readFileSync(tlsFiles[0]), cert: fs.readFileSync(tlsFiles[1]) }, (req, res) => {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000');
+    app(req, res);
+  }).listen(HTTPS_PORT, '0.0.0.0', () => console.log('HTTPS شغّال على https://localhost:' + HTTPS_PORT));
+  http.createServer((req, res) => {
+    const host = String(req.headers.host || 'localhost').replace(/:\d+$/, '');
+    res.writeHead(301, { Location: 'https://' + host + ':' + HTTPS_PORT + req.url });
+    res.end();
+  }).listen(PORT, '0.0.0.0', () => console.log('HTTP على ' + PORT + ' بيحوّل لـ HTTPS'));
+} else {
+  http.createServer(app).listen(PORT, '0.0.0.0', () => console.log('في السكة شغّال على http://localhost:' + PORT + ' (من غير HTTPS: شغّل start-https.bat)'));
+}

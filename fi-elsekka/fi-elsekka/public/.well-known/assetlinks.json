@@ -1,0 +1,8 @@
+[{
+  "relation": ["delegate_permission/common.handle_all_urls"],
+  "target": {
+    "namespace": "android_app",
+    "package_name": "com.fielsekka.app",
+    "sha256_cert_fingerprints": ["27:BD:82:2E:E8:79:18:F0:80:0A:0A:F9:F5:BB:24:22:01:5B:80:BC:31:9A:BC:36:2D:AA:1D:AE:3C:A3:74:4E"]
+  }
+}]

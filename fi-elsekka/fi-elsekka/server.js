@@ -1182,7 +1182,7 @@ async function app(req, res) {
     const url = new URL(req.url, 'http://localhost');
     if (String(req.headers['x-forwarded-proto'] || '') === 'https') res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
     { const ip = clientIp(req), n = (flood.get(ip) || 0) + 1; flood.set(ip, n); if (n > 1500) fail(429, 'طلبات كتير، استنى شوية'); }
-    if (url.pathname === '/api/track' && (req.method === 'GET' || req.method === 'POST')) return handleTrack(req, res, url);
+    if (url.pathname === '/.well-known/assetlinks.json') return gz(res, 200, { ...SEC, 'Content-Type': 'application/json; charset=utf-8' }, '[{"relation":["delegate_permission/common.handle_all_urls"],"target":{"namespace":"android_app","package_name":"com.fielsekka.app","sha256_cert_fingerprints":["27:BD:82:2E:E8:79:18:F0:80:0A:0A:F9:F5:BB:24:22:01:5B:80:BC:31:9A:BC:36:2D:AA:1D:AE:3C:A3:74:4E"]}}]');
     if (url.pathname === '/api/route' && req.method === 'GET') return handleRoute(req, res, url);
     if (url.pathname.startsWith('/api/img/') && req.method === 'GET') return handleImg(req, res, url);
     if (url.pathname === '/api/geocode' && req.method === 'GET') return handleGeocode(req, res, url);
